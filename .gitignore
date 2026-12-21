@@ -7,4 +7,8 @@ mobile-dist/
 .vite/
 *.log
 kk-growth-record.json
+*.docx
+*.kk-index.json
+KK成长记录_*.json
+backups/
 .DS_Store

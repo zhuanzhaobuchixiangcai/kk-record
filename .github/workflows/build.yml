@@ -24,12 +24,12 @@ jobs:
       - name: Build and package Windows app
         env:
           ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
-        run: npm run package:win -- --publish never
+        run: npm run package:win
       - name: Upload Windows app
         uses: actions/upload-artifact@v4
         with:
           name: KK成长记录-Windows
-          path: dist/*.exe
+          path: desktop-dist-repaired/*.exe
           if-no-files-found: error
 
   web:

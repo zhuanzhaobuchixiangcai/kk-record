@@ -15,11 +15,17 @@ const TABLES = {
 const q = (name) => `w:${name}`;
 function textOf(node) {
   const parts = [];
+  let seenParagraph = false;
   const visit = (current) => Array.from(current.childNodes || []).forEach((child) => {
     if (child.nodeType !== 1) return;
-    if (child.nodeName === q('t')) parts.push(child.textContent || '');
-    else if (child.nodeName === q('br')) parts.push('\n');
+    if (child.nodeName === q('p')) {
+      if (seenParagraph) parts.push('\n');
+      seenParagraph = true;
+      visit(child);
+    } else if (child.nodeName === q('t')) parts.push(child.textContent || '');
+    else if ([q('br'), q('cr')].includes(child.nodeName)) parts.push('\n');
     else if (child.nodeName === q('tab')) parts.push('\t');
+    else if ([q('pPr'), q('rPr'), q('tcPr')].includes(child.nodeName)) return;
     else visit(child);
   });
   visit(node);
@@ -27,7 +33,8 @@ function textOf(node) {
 }
 const rowCells = (row) => Array.from(row.childNodes || []).filter((node) => node.nodeType === 1 && node.nodeName === q('tc'));
 const rowValues = (row) => rowCells(row).map(textOf);
-const isPlaceholder = (values) => values.every((value) => !value.trim() || /^\[|^_+$/.test(value.trim()));
+const isPlaceholder = (values) => values.every((value) =>
+  /^(?:_*|\[(?:填写|事实|判断|数据、原文或材料|一个动作|待补)\]|工作\/英语\/金融\/认知\/逻辑\/审美\/健身)$/.test(value.trim()));
 const canonical = (record) => JSON.stringify({ type: record.type, values: record.values });
 const signature = (record) => crypto.createHash('sha256').update(canonical(record)).digest('hex');
 
@@ -36,6 +43,7 @@ function clone(node) {
 }
 
 function bookmarkName(id) {
+  if (/^word-kk_[a-f0-9]{32}$/.test(id)) return id.slice(5);
   return `kk_${crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 32)}`;
 }
 
@@ -44,19 +52,23 @@ function rowHasRecordId(row, id) {
   return Array.from(row.getElementsByTagName(q('bookmarkStart'))).some((node) => node.getAttribute(q('name')) === name);
 }
 
-function removeRecordBookmark(row) {
-  const starts = Array.from(row.getElementsByTagName(q('bookmarkStart'))).filter((node) => (node.getAttribute(q('name')) || '').startsWith('kk_'));
-  const ids = new Set(starts.map((node) => node.getAttribute(q('id'))));
-  starts.forEach((node) => node.parentNode.removeChild(node));
-  Array.from(row.getElementsByTagName(q('bookmarkEnd'))).filter((node) => ids.has(node.getAttribute(q('id')))).forEach((node) => node.parentNode.removeChild(node));
+function newDataRow(template) {
+  const row = clone(template);
+  for (const tag of ['bookmarkStart', 'bookmarkEnd']) {
+    for (const node of Array.from(row.getElementsByTagName(q(tag)))) node.parentNode.removeChild(node);
+  }
+  for (const node of [row, ...Array.from(row.getElementsByTagName('*'))]) {
+    node.removeAttribute('w14:paraId');
+    node.removeAttribute('w14:textId');
+  }
+  clearRowFlag(row, 'tblHeader');
+  return row;
 }
 
-function ensureRecordBookmark(document, row, id) {
+function ensureRecordBookmark(document, row, id, nextId) {
   if (rowHasRecordId(row, id)) return;
   const paragraph = firstChild(rowCells(row)[0], 'p');
   if (!paragraph) return;
-  const starts = Array.from(document.getElementsByTagName(q('bookmarkStart')));
-  const nextId = starts.reduce((max, node) => Math.max(max, Number(node.getAttribute(q('id')) || 0)), 0) + 1;
   const start = document.createElement(q('bookmarkStart'));
   start.setAttribute(q('id'), String(nextId));
   start.setAttribute(q('name'), bookmarkName(id));
@@ -65,10 +77,6 @@ function ensureRecordBookmark(document, row, id) {
   const properties = firstChild(paragraph, 'pPr');
   paragraph.insertBefore(start, properties ? properties.nextSibling : paragraph.firstChild);
   paragraph.appendChild(end);
-}
-
-function recordSignature(type, headers, row) {
-  return signature({ type, values: Object.fromEntries(headers.map((header, index) => [header, rowValues(row)[index] || ''])) });
 }
 
 function firstChild(node, name) {
@@ -160,17 +168,19 @@ function setCellText(cell, value) {
   if (!paragraph) { paragraph = document.createElement(q('p')); cell.appendChild(paragraph); }
   const paragraphProperties = firstChild(paragraph, 'pPr');
   const bookmarks = Array.from(paragraph.childNodes || []).filter((node) => node.nodeType === 1 && [q('bookmarkStart'), q('bookmarkEnd')].includes(node.nodeName));
-  let styleRunProperties = null;
-  const firstRun = Array.from(paragraph.childNodes || []).find((node) => node.nodeType === 1 && node.nodeName === q('r'));
-  if (firstRun) styleRunProperties = firstChild(firstRun, 'rPr');
+  // An empty cell has no run yet. Its paragraph mark carries the template font.
+  const styleRunProperties = firstChild(firstChild(paragraph, 'r') || {}, 'rPr')
+    || firstChild(paragraphProperties || {}, 'rPr');
   Array.from(paragraph.childNodes || []).forEach((child) => {
     if (child !== paragraphProperties && !bookmarks.includes(child)) paragraph.removeChild(child);
   });
   const run = document.createElement(q('r'));
   if (styleRunProperties) run.appendChild(clone(styleRunProperties));
-  const lines = String(value || '').split(/\r?\n/);
-  lines.forEach((line, index) => {
-    if (index) run.appendChild(document.createElement(q('br')));
+  String(value || '').split(/([\n\t])/).forEach((line) => {
+    if (line === '\n' || line === '\t') {
+      run.appendChild(document.createElement(q(line === '\t' ? 'tab' : 'br')));
+      return;
+    }
     const t = document.createElement(q('t'));
     if (/^\s|\s$/.test(line)) t.setAttribute('xml:space', 'preserve');
     t.appendChild(document.createTextNode(line));
@@ -195,7 +205,10 @@ function prepareTable(table) {
     let trPr = firstChild(rows[0], 'trPr');
     if (!trPr) { trPr = table.ownerDocument.createElement(q('trPr')); rows[0].insertBefore(trPr, rows[0].firstChild); }
     let header = firstChild(trPr, 'tblHeader');
-    if (!header) { header = table.ownerDocument.createElement(q('tblHeader')); trPr.appendChild(header); }
+    if (!header) {
+      header = table.ownerDocument.createElement(q('tblHeader'));
+      trPr.insertBefore(header, firstChild(trPr, 'jc') || null);
+    }
     header.setAttribute(q('val'), '1');
   }
   rows.slice(1).forEach((row) => clearRowFlag(row, 'cantSplit'));
@@ -207,18 +220,53 @@ function replaceRows(table, rows) {
   const properties = firstChild(table, 'tblPr');
   const grid = firstChild(table, 'tblGrid');
   const anchor = grid || properties;
-  if (anchor) table.insertBefore(rows[0], anchor.nextSibling);
-  else rows.forEach((row) => table.appendChild(row));
-  rows.slice(1).forEach((row) => table.appendChild(row));
+  table.insertBefore(rows[0], anchor?.nextSibling || null);
+  const journal = firstChild(properties || {}, 'tblStyle')?.getAttribute(q('val')) === 'KKJournal';
+  rows.slice(1).forEach((row) => {
+    table.appendChild(row);
+    // Keep short journal entries together, but let longer notes span pages.
+    if (!journal || rowValues(row).some(value => value.length > 115 || value.split('\n').length > 7)) return;
+    let props = firstChild(row, 'trPr');
+    if (!props) {
+      props = table.ownerDocument.createElement(q('trPr'));
+      row.insertBefore(props, row.firstChild);
+    }
+    const afterSplit = Array.from(props.childNodes).find(node =>
+      ['trHeight', 'tblHeader', 'tblCellSpacing', 'jc', 'hidden', 'ins', 'del', 'trPrChange'].includes(node.localName));
+    props.insertBefore(table.ownerDocument.createElement(q('cantSplit')), afterSplit || null);
+  });
   normalizeTableOrder(table);
 }
 
-async function readIndex(docPath) {
-  try { return JSON.parse(await fsp.readFile(`${docPath}.kk-index.json`, 'utf8')); }
-  catch { return { ids: {}, signatures: {} }; }
+async function readWord(docPath) {
+  if (!docPath) throw new Error('请先选择 KK个人成长系统.docx');
+  const [original, rawIndex, stat] = await Promise.all([
+    fsp.readFile(docPath),
+    fsp.readFile(`${docPath}.kk-index.json`, 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    }),
+    fsp.stat(docPath)
+  ]);
+  let index;
+  try {
+    index = rawIndex === null ? { ids: {}, signatures: {} } : JSON.parse(rawIndex);
+    if (!index?.ids || !index.signatures || Object.getPrototypeOf(index.ids) !== Object.prototype ||
+        Object.getPrototypeOf(index.signatures) !== Object.prototype) throw new Error();
+  } catch {
+    throw new Error('Word 记录索引损坏，请从备份恢复对应的 .kk-index.json 文件。');
+  }
+  const zip = await JSZip.loadAsync(original, { checkCRC32: true });
+  const part = zip.file('word/document.xml');
+  if (!part) throw new Error('所选文件不是有效的 Word 文档。');
+  let invalid = false;
+  const document = new DOMParser({ errorHandler: () => { invalid = true; } })
+    .parseFromString(await part.async('string'), 'application/xml');
+  if (invalid || document?.documentElement?.localName !== 'document') throw new Error('Word 文件结构异常，请在 Word 中检查文档。');
+  return { index, rawIndex, original, zip, document, modified: stat.mtime.toISOString() };
 }
 
-async function writeAtomic(filePath, data) {
+async function writeAtomic(filePath, data, original) {
   const temp = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
   let dataWritten = false;
   try {
@@ -226,6 +274,9 @@ async function writeAtomic(filePath, data) {
     dataWritten = true;
     for (let attempt = 0; ; attempt += 1) {
       try {
+        if (original && !(await fsp.readFile(filePath)).equals(original)) {
+          throw new Error('保存期间 Word 文档发生了变化。请确认最新内容后重试。');
+        }
         await fsp.rename(temp, filePath);
         return;
       } catch (error) {
@@ -234,17 +285,13 @@ async function writeAtomic(filePath, data) {
       }
     }
   } catch (error) {
-    if (['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) {
+    if (dataWritten && original && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) {
       let recoveryPath = temp;
-      if (dataWritten) {
-        const pending = `${filePath}.${process.pid}.${crypto.randomUUID()}.pending.docx`;
-        try {
-          await fsp.rename(temp, pending);
-          recoveryPath = pending;
-        } catch {}
-      } else {
-        await fsp.rm(temp, { force: true }).catch(() => {});
-      }
+      const pending = `${filePath}.${process.pid}.${crypto.randomUUID()}.pending.docx`;
+      try {
+        await fsp.rename(temp, pending);
+        recoveryPath = pending;
+      } catch {}
       throw new Error(`无法替换文件：${filePath}。文件可能正被 Word、文件预览或云盘同步占用。请关闭它们后重试。原文档未被替换，备份保留在同目录的 backups 文件夹；本次待保存的文档保留在：${recoveryPath}`, { cause: error });
     }
     await fsp.rm(temp, { force: true }).catch(() => {});
@@ -265,77 +312,185 @@ async function findDefaultDocument() {
   return null;
 }
 
-async function saveRecords(docPath, records) {
+function readRows(table, type, index) {
+  const [header, ...rows] = Array.from(table.childNodes).filter(node => node.nodeName === q('tr'));
+  const byBookmark = new Map(Object.keys(index.ids).map(id => [bookmarkName(id), id]));
+  const entries = [];
+  const placeholders = [];
+  const ids = new Set();
+  const headers = TABLES[type];
+  for (const row of rows) {
+    const contents = rowValues(row);
+    if (contents.length !== headers.length) throw new Error(`${type}表格存在合并或缺失的单元格，请先检查 Word。`);
+    if (isPlaceholder(contents)) { placeholders.push(row); continue; }
+    const values = Object.fromEntries(headers.map((field, i) => [field, contents[i]]));
+    const sig = signature({ type, values });
+    const mark = Array.from(row.getElementsByTagName(q('bookmarkStart')))
+      .map(node => node.getAttribute(q('name'))).find(name => /^kk_[a-f0-9]{32}$/.test(name));
+    // Older documents may have an index but no bookmarks, or vice versa.
+    let id = mark ? byBookmark.get(mark) || `word-${mark}` : index.signatures[sig];
+    if (id && ids.has(id) && mark) throw new Error(`${type}中有重复的记录书签，请检查 Word。`);
+    if (!id || ids.has(id)) {
+      id = `word-${sig}`;
+      for (let i = 2; ids.has(id); i++) id = `word-${sig}-${i}`;
+    }
+    ids.add(id);
+    entries.push({ row, mark, values, sig, id });
+  }
+  return { header, placeholders, entries };
+}
+
+async function readWordRecords(docPath) {
+  const { document, index, modified } = await readWord(docPath);
+  const records = [];
+  let found = false;
+  for (const [type, headers] of Object.entries(TABLES)) {
+    const table = findTable(document, headers);
+    if (!table) continue;
+    found = true;
+    for (const { id, values, sig } of readRows(table, type, index).entries) {
+      const old = index.ids[id];
+      const updatedAt = (old?.signature === sig && old.updatedAt) || modified;
+      records.push({ id, type, date: values.日期, values, updatedAt });
+    }
+  }
+  if (!found) throw new Error('没有找到成长记录表格，请检查所选文档。');
+  return records;
+}
+
+function normalizeValues(type, values) {
+  return Object.fromEntries(TABLES[type].map(field => {
+    const value = values[field] ?? '';
+    if (typeof value !== 'string' || /[^\x09\x0a\x0d\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u.test(value)) {
+      throw new Error(`“${field}”包含 Word 无法显示的字符，请检查后重试。`);
+    }
+    return [field, value.replace(/\r\n?/g, '\n')];
+  }));
+}
+
+// Move dated entries only. Handwritten dates such as 10.12.2026 are ambiguous.
+function sortedRows(entries) {
+  const dated = entry => /^\d{4}-\d{2}-\d{2}$/.test(entry.values.日期);
+  const sorted = entries.filter(dated).sort((a, b) => a.values.日期.localeCompare(b.values.日期));
+  let i = 0;
+  return entries.map(entry => (dated(entry) ? sorted[i++] : entry).row);
+}
+
+async function updateDocument(docPath, records) {
   if (!docPath) throw new Error('请先选择 KK个人成长系统.docx');
   const resolved = path.resolve(docPath);
-  await fsp.access(resolved, fs.constants.R_OK | fs.constants.W_OK);
-  const index = await readIndex(resolved);
-  const zip = await JSZip.loadAsync(await fsp.readFile(resolved));
-  const xml = await zip.file('word/document.xml').async('string');
-  const document = new DOMParser().parseFromString(xml, 'application/xml');
+  const { index, rawIndex, original, zip, document } = await readWord(resolved);
   const grouped = new Map();
-  let skipped = 0;
   for (const record of records) {
-    if (!TABLES[record.type] || !record.values || !record.values['日期']) continue;
-    const id = record.id || crypto.randomUUID();
-    const normalized = { id, type: record.type, values: record.values, date: record.values['日期'] };
-    const sig = signature(normalized);
-    const existing = index.ids[id];
-    if (existing && existing.type !== record.type) throw new Error('不能修改已保存记录的类型');
-    if (existing?.signature === sig || (index.signatures[sig] && index.signatures[sig] !== id)) { skipped += 1; continue; }
+    if (!Object.hasOwn(TABLES, record?.type) || !record.values?.日期 ||
+        typeof record.id !== 'string' || !record.id || Object.hasOwn(Object.prototype, record.id)) {
+      throw new Error('记录类型、日期或编号有误，未修改文档。');
+    }
     if (!grouped.has(record.type)) grouped.set(record.type, []);
-    grouped.get(record.type).push({ ...normalized, previousSignature: existing?.signature || null, previousValues: record.previousValues || null });
-    Object.keys(index.signatures).filter((key) => index.signatures[key] === id).forEach((key) => delete index.signatures[key]);
-    index.ids[id] = { type: record.type, signature: sig };
-    index.signatures[sig] = id;
+    grouped.get(record.type).push(record);
   }
-  if (!grouped.size) return { added: 0, updated: 0, skipped: records.length, backup: null, path: resolved };
-  Array.from(document.getElementsByTagName(q('tbl'))).forEach(normalizeTableOrder);
-  let added = 0;
-  let updated = 0;
+  const starts = Array.from(document.getElementsByTagName(q('bookmarkStart')));
+  let nextId = starts.reduce((max, node) => Math.max(max, Number(node.getAttribute(q('id'))) || 0), 0);
+  const result = { added: 0, updated: 0, skipped: 0, merged: [], duplicateIds: [], backup: null, path: resolved };
   for (const [type, incoming] of grouped) {
     const headers = TABLES[type];
     const table = findTable(document, headers);
     if (!table) throw new Error(`找不到 Word 表格：${type}`);
+    const { header, placeholders, entries } = readRows(table, type, index);
     prepareTable(table);
-    const rows = Array.from(table.childNodes || []).filter((node) => node.nodeType === 1 && node.nodeName === q('tr'));
-    const header = rows[0];
-    const data = rows.slice(1);
-    const placeholders = data.filter((row) => isPlaceholder(rowValues(row)));
-    const actual = data.filter((row) => !isPlaceholder(rowValues(row)));
     for (const record of incoming) {
-      let row;
-      if (record.previousSignature) {
-        row = actual.find((candidate) => rowHasRecordId(candidate, record.id))
-          || actual.find((candidate) => recordSignature(type, headers, candidate) === record.previousSignature)
-          || (record.previousValues && actual.find((candidate) => JSON.stringify(rowValues(candidate)) === JSON.stringify(headers.map((field) => record.previousValues[field] || ''))));
-        if (!row) throw new Error(`找不到 Word 中原有的记录（${record.id}），未修改文档`);
-      } else {
-        row = placeholders.shift();
-        if (!row) row = clone(actual[actual.length - 1] || data[data.length - 1] || header);
-        removeRecordBookmark(row);
+      const { id, updatedAt = new Date().toISOString() } = record;
+      const existing = index.ids[id];
+      if (existing && existing.type !== type) throw new Error('不能修改已保存记录的类型');
+      const values = normalizeValues(type, record.values);
+      const previous = record.previousValues && normalizeValues(type, record.previousValues);
+      const previousSig = previous && signature({ type, values: previous });
+      const name = bookmarkName(id);
+      let entry = entries.find(item => item.mark === name) || entries.find(item => item.id === id);
+      if (!entry && (existing || previous)) {
+        // Only match an unmarked legacy row when there is one unambiguous candidate.
+        const matches = entries.filter(item => !item.mark && (item.sig === existing?.signature || item.sig === previousSig));
+        if (matches.length === 1 && !index.ids[matches[0].id]) entry = matches[0];
       }
+      if (!entry && (existing || previous)) throw new Error(`找不到 Word 中原有的记录（${values.日期}），未修改文档。`);
+      let sig = signature({ type, values });
+      const age = Date.parse(existing?.updatedAt) - Date.parse(record.updatedAt);
+      if (entry && entry.sig === existing?.signature && age >= 0) {
+        if (entry.sig !== sig && age === 0) {
+          throw new Error(`${values.日期} 的记录有相同的修改时间但内容不同，未修改文档。`);
+        }
+        result.merged.push({ id, type, date: entry.values.日期, values: entry.values, updatedAt: existing.updatedAt });
+        result.skipped++;
+        continue;
+      }
+      if (entry?.sig === sig) { result.skipped++; continue; }
+      if (entry && (previous ? previousSig !== entry.sig : entry.sig !== existing?.signature)) {
+        // Apply independent Word and app edits, never silently overwrite a shared field.
+        for (const field of headers) {
+          const current = entry.values[field];
+          if (values[field] === current || current === previous?.[field]) continue;
+          if (!previous || values[field] !== previous[field]) {
+            throw new Error(`${values.日期} 的“${field}”与 Word 中的内容有冲突。请先核对文档，本次未写入。`);
+          }
+          values[field] = current;
+        }
+        sig = signature({ type, values });
+        result.merged.push({ id, type, date: values.日期, values, updatedAt });
+        if (entry.sig === sig) { result.skipped++; continue; }
+      }
+      if (entries.some(item => item.sig === sig)) {
+        if (entry) throw new Error('修改后的内容与另一条记录完全相同，未修改文档。');
+        result.duplicateIds.push(id);
+        result.skipped++;
+        continue;
+      }
+      const row = entry?.row || placeholders.shift() || newDataRow(entries.at(-1)?.row || header);
       const cells = rowCells(row);
-      headers.forEach((field, index) => setCellText(cells[index], record.values[field] || ''));
+      headers.forEach((field, i) => {
+        if (entry?.values[field] !== values[field]) setCellText(cells[i], values[field]);
+      });
       clearRowFlag(row, 'cantSplit');
-      ensureRecordBookmark(document, row, record.id);
-      if (record.previousSignature) updated += 1;
-      else { actual.push(row); added += 1; }
+      ensureRecordBookmark(document, row, id, ++nextId);
+      if (entry) {
+        Object.assign(entry, { mark: name, id, values, sig });
+        result.updated++;
+      } else {
+        entries.push({ row, mark: name, id, values, sig });
+        result.added++;
+      }
+      if (existing && index.signatures[existing.signature] === id) delete index.signatures[existing.signature];
+      index.ids[id] = { type, signature: sig, updatedAt };
+      index.signatures[sig] = id;
     }
-    actual.sort((a, b) => (rowValues(a)[0] || '').localeCompare(rowValues(b)[0] || ''));
-    replaceRows(table, [header, ...actual, ...placeholders]);
+    replaceRows(table, [header, ...sortedRows(entries), ...placeholders]);
   }
+  if (!result.added && !result.updated) return result;
+  Array.from(document.getElementsByTagName(q('tbl'))).forEach(normalizeTableOrder);
+  zip.file('word/document.xml', new XMLSerializer().serializeToString(document));
+  const output = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   const backupDir = path.join(path.dirname(resolved), 'backups');
   await fsp.mkdir(backupDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backup = path.join(backupDir, `${path.basename(resolved, '.docx')}_${stamp}.docx`);
-  await fsp.copyFile(resolved, backup);
-  zip.file('word/document.xml', new XMLSerializer().serializeToString(document));
-  await writeAtomic(resolved, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
-  await writeAtomic(`${resolved}.kk-index.json`, JSON.stringify(index, null, 2));
-  return { added, updated, skipped: records.length - added - updated, backup, path: resolved };
+  result.backup = path.join(backupDir, `${path.basename(resolved, '.docx')}_${stamp}.docx`);
+  await fsp.writeFile(result.backup, original, { flag: 'wx' });
+  if (rawIndex !== null) await fsp.writeFile(`${result.backup}.kk-index.json`, rawIndex, { flag: 'wx' });
+  await writeAtomic(resolved, output, original);
+  try {
+    await writeAtomic(`${resolved}.kk-index.json`, JSON.stringify(index, null, 2));
+  } catch {
+    result.warning = '记录已写入 Word，但索引更新失败。请检查 .kk-index.json 文件的写入权限。';
+  }
+  return result;
+}
+
+// The desktop app has one active document. Serialize saves through its main process.
+let writeQueue = Promise.resolve();
+function saveRecords(docPath, records) {
+  const task = writeQueue.then(() => updateDocument(docPath, records));
+  writeQueue = task.catch(() => {});
+  return task;
 }
 
 async function saveRecord(docPath, record) { return saveRecords(docPath, [record]); }
 
-module.exports = { TABLES, findDefaultDocument, saveRecord, saveRecords };
+module.exports = { TABLES, findDefaultDocument, readWordRecords, saveRecord, saveRecords };

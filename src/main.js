@@ -1,239 +1,486 @@
-import { Document, Packer, Paragraph, HeadingLevel, Table, TableCell, TableRow, WidthType, TableLayoutType, ShadingType, AlignmentType } from 'docx';
+import { TYPES, typeNames, today, isDate, planImport, promptFor, contentKey } from './records.js';
+import { createWordBlob } from './exportWord.js';
+import { icon } from './icons.js';
 import './styles.css';
 
-const TYPES = {
-  '每日或事件记录': {
-    headers: ['日期', '领域', '发生了什么', '我的判断', '证据/原话', '下一步', '结果'],
-    columnWidths: [900, 1000, 1600, 1500, 1650, 1400, 1310],
-    fields: [
-      ['日期', 'date'], ['领域', 'choice', ['工作', '英语', '金融', '认知', '逻辑', '审美', '健身', '其他']],
-      ['发生了什么', 'long'], ['我的判断', 'long'], ['证据/原话', 'long'], ['下一步', 'long'], ['结果', 'long']
-    ]
-  },
-  '金融认知记录': {
-    headers: ['日期', '主题/材料', '我认为的核心机制', '事实依据', '我的推论', '反例或不确定性', 'AI校正后的表述'],
-    columnWidths: [900, 1300, 1500, 1250, 1350, 1550, 1510],
-    fields: [['日期', 'date'], ['主题/材料', 'long'], ['我认为的核心机制', 'long'], ['事实依据', 'long'], ['我的推论', 'long'], ['反例或不确定性', 'long'], ['AI校正后的表述', 'long']]
-  },
-  '外贸案例记录': {
-    headers: ['日期', '客户阶段', '需求与证据', '我的动作', '客户反应', '复盘结论', '下次实验'],
-    columnWidths: [900, 1200, 1600, 1450, 1250, 1450, 1510],
-    fields: [['日期', 'date'], ['客户阶段', 'choice', ['首次询盘', '已报价', '价格异议', '沉默', '样品', '谈判', '成交', '其他']], ['需求与证据', 'long'], ['我的动作', 'long'], ['客户反应', 'long'], ['复盘结论', 'long'], ['下次实验', 'long']]
-  }
-};
+const desktop = window.kkDesktop;
+const $ = selector => document.querySelector(selector);
+const app = $('#app');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+const pages = { write: '写记录', book: '记录库', review: '阶段复盘' };
+let page = 'write', type = typeNames[0], records = [], editing = null, busy = false;
+let month = new Date(), filter = {}, shown = 20, status, database, returnTo = 'write';
+const dialog = document.createElement('dialog');
+const toast = document.createElement('div');
+toast.setAttribute('role', 'status');
+toast.className = 'toast';
+document.body.append(dialog, toast);
+let timer;
 
-const DB_NAME = 'kk-growth-record';
-const DB_VERSION = 1;
-const STORE = 'records';
-const app = document.querySelector('#app');
-let currentType = '每日或事件记录';
-let editingRecord = null;
-
+function message(text, error = false) {
+  clearTimeout(timer);
+  toast.className = 'toast visible' + (error ? ' error' : '');
+  toast.textContent = text;
+  (dialog.open ? dialog : document.body).append(toast);
+  timer = setTimeout(() => toast.classList.remove('visible'), error ? 10000 : 2300);
+}
+function onError(e) {
+  message(String(e.message || e).replace(/^Error invoking remote method .*?: Error: /, ''), true);
+}
 function openDb() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      const store = db.createObjectStore(STORE, { keyPath: 'id' });
+    const req = indexedDB.open('kk-growth-record', 1);
+    req.onupgradeneeded = () => {
+      const store = req.result.createObjectStore('records', { keyPath: 'id' });
       store.createIndex('type', 'type');
       store.createIndex('date', 'date');
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
   });
 }
-
-async function allRecords() {
-  const db = await openDb();
+function transact(mode, apply) {
   return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE).objectStore(STORE).getAll();
-    request.onsuccess = () => resolve(request.result.sort((a, b) => `${a.date}${a.updatedAt}`.localeCompare(`${b.date}${b.updatedAt}`)));
-    request.onerror = () => reject(request.error);
+    const tx = database.transaction('records', mode);
+    tx.oncomplete = () => resolve(request?.result);
+    tx.onabort = () => reject(tx.error || new Error('本机存储不可用，请检查剩余空间。'));
+    let request;
+    try { request = apply(tx.objectStore('records')); }
+    catch (e) { tx.abort(); reject(e); }
   });
 }
-
-async function putRecord(record) {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE, 'readwrite').objectStore(STORE).put(record);
-    request.onsuccess = resolve;
-    request.onerror = () => reject(request.error);
-  });
+async function refresh() {
+  records = (await transact('readonly', s => s.getAll())).sort((a, b) =>
+    b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt));
 }
-
-async function deleteRecord(id) {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE, 'readwrite').objectStore(STORE).delete(id);
-    request.onsuccess = resolve;
-    request.onerror = () => reject(request.error);
+async function commit(changes, result) {
+  const merged = new Map(result?.merged?.map(r => [r.id, r]));
+  const accepted = changes.filter(r => !result?.duplicateIds?.includes(r.id));
+  await transact('readwrite', store => {
+    for (const r of accepted) store.put(merged.get(r.id) ?? r);
   });
+  await refresh();
+  return accepted.length;
 }
-
-function uid() { return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`; }
-function escapeHtml(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])); }
-function today() { return new Date().toISOString().slice(0, 10); }
-
+function button(action, symbol, text, cls = '', extra = '') {
+  return `<button class="${cls}" type="button" data-action="${action}" ${extra}>${symbol ? icon(symbol) : ''}${text}</button>`;
+}
+function small(action, symbol, label, extra = '') {
+  return button(action, symbol, '', 'icon-btn', `title="${label}" aria-label="${label}" ${extra}`);
+}
+function modal(title, content, footer = '') {
+  dialog.innerHTML = `<div class="modal-head"><h2 id="modal-title">${esc(title)}</h2>${small('close','close','关闭')}</div>
+    <div class="modal-body">${content}</div>${footer ? `<div class="modal-foot">${footer}</div>` : ''}`;
+  dialog.setAttribute('aria-labelledby','modal-title');
+  if (!dialog.open) dialog.showModal();
+  $('.modal-body').scrollTop = 0;
+}
 function render() {
-  const definition = TYPES[currentType];
-  app.innerHTML = `
-    <div class="shell">
-      <aside class="sidebar">
-        <div class="brand"><h1>KK 成长记录</h1><p>工作、学习与认知的长期数据库</p></div>
-        <div class="side-label">记录类型</div>
-        <nav class="type-nav">${Object.keys(TYPES).map(type => `<button class="type-button ${type === currentType ? 'active' : ''}" data-type="${escapeHtml(type)}">${escapeHtml(type)}</button>`).join('')}</nav>
-        <div class="side-tools"><button class="button" id="choose-word" ${window.kkDesktop ? '' : 'hidden'}>选择 Word 文档</button><button class="button" id="export">${window.kkDesktop ? '打开 Word 文档' : '导出 Word 文档'}</button><button class="button" id="export-json">导出记录 JSON</button><button class="button" id="import">导入记录 JSON</button><input id="import-file" type="file" accept="application/json" hidden /></div>
-        <div class="muted">电脑端保存会直接写入 KK个人成长系统.docx，并先自动备份。手机端保存到本地，导出 JSON 后在电脑端导入。</div>
-      </aside>
-      <main class="main">
-        <div class="topbar"><strong id="storage-title">本地记录</strong><span class="path" id="storage-path">手机端保存在本地；电脑端可直接写入 Word</span></div>
-        <section class="panel">
-          <div class="panel-head"><h2>${escapeHtml(currentType)}</h2><span id="form-state">保存后可随时导出为 Word</span></div>
-          <form class="form" id="record-form">${definition.fields.map(([label, kind, options]) => fieldHtml(label, kind, options)).join('')}</form>
-          <div class="actions"><div class="message" id="message"></div><div class="action-buttons"><button class="button" type="button" id="clear">${editingRecord ? '取消编辑' : '清空'}</button><button class="button primary" type="button" id="save">${editingRecord ? '保存修改' : '保存记录'}</button></div></div>
-          <div class="records"><h3>已保存记录</h3><div id="record-list"></div></div>
-        </section>
-      </main>
-    </div>`;
-  document.querySelectorAll('[data-type]').forEach(button => button.addEventListener('click', () => { editingRecord = null; currentType = button.dataset.type; render(); }));
-  document.querySelector('#clear').addEventListener('click', clearForm);
-  document.querySelector('#save').addEventListener('click', saveForm);
-  document.querySelector('#export').addEventListener('click', exportWord);
-  document.querySelector('#choose-word').addEventListener('click', chooseWord);
-  document.querySelector('#export-json').addEventListener('click', exportJson);
-  document.querySelector('#import').addEventListener('click', () => document.querySelector('#import-file').click());
-  document.querySelector('#import-file').addEventListener('change', importJson);
-  refreshDesktopStatus();
-  loadList();
+  const tools = desktop ? (status?.exists ? '已连接 Word' : '选择 Word') : '本机存储';
+  app.innerHTML = `<header class="bar"><div class="wrap">
+    <div class="brand"><img src="./icon.svg" width="36" height="36" alt="">KK 成长记录</div>
+    <nav>${Object.entries(pages).map(([key, label]) => button('page',key,label, key === page ? 'active' : '', `data-view="${key}" ${key === page ? 'aria-current="page"' : ''}`)).join('')}</nav>
+    <div class="tools">${button('tools', '', `<i></i>${tools}`, 'status' + (desktop && !status?.exists ? ' warn' : ''))}
+    ${button('tools','database','数据管理','outline')}</div>
+    </div></header><main class="wrap">${page === 'write' ? editor() : library()}</main>`;
+  if (page === 'write') {
+    showCalendar();
+    updateDraftStatus();
+    document.querySelectorAll('#record-form textarea').forEach(grow);
+  } else showRecords();
 }
-
-function fieldHtml(label, kind, options) {
-  const id = `field-${Object.keys(TYPES[currentType].fields).length}-${label}`;
-  if (kind === 'choice') return `<label for="${escapeHtml(id)}">${escapeHtml(label)}</label><select id="${escapeHtml(id)}" data-label="${escapeHtml(label)}">${options.map(option => `<option>${escapeHtml(option)}</option>`).join('')}</select>`;
-  if (kind === 'date') return `<label for="${escapeHtml(id)}">${escapeHtml(label)}</label><input id="${escapeHtml(id)}" data-label="${escapeHtml(label)}" type="date" value="${today()}" />`;
-  return `<label for="${escapeHtml(id)}">${escapeHtml(label)}</label><textarea id="${escapeHtml(id)}" data-label="${escapeHtml(label)}" placeholder="填写${escapeHtml(label)}"></textarea>`;
+function draftKey() { return 'kk:writing:' + (editing ? 'edit:' + editing.id : type); }
+function readDraft() {
+  try { return JSON.parse(localStorage.getItem(draftKey())); } catch { return null; }
 }
-
-function formValues() { return TYPES[currentType].fields.map(([label]) => [label, document.querySelector(`[data-label="${CSS.escape(label)}"]`).value.trim()]); }
-function clearForm() {
-  editingRecord = null;
-  document.querySelector('#record-form').reset();
-  document.querySelector('[type=date]').value = today();
-  document.querySelector('#clear').textContent = '清空';
-  document.querySelector('#save').textContent = '保存记录';
-  document.querySelector('#form-state').textContent = '保存后可随时导出为 Word';
+function values() {
+  return Object.fromEntries([...document.querySelectorAll('[data-label]')].map(el => [el.dataset.label, el.value]));
 }
-
-async function saveForm() {
-  const pairs = formValues();
-  const values = Object.fromEntries(pairs);
-  const message = document.querySelector('#message');
-  if (!values['日期'] || !pairs.slice(1).some(([, value]) => value)) { message.textContent = '请填写日期，并至少填写一项内容。'; message.className = 'message error'; return; }
-  const wasEditing = Boolean(editingRecord);
-  const record = { id: editingRecord?.id || uid(), type: currentType, date: values['日期'], values, updatedAt: new Date().toISOString() };
+function saveDraft() {
+  const data = values();
+  const previous = readDraft();
   try {
-    const result = window.kkDesktop ? await window.kkDesktop.saveRecord(editingRecord ? { ...record, previousValues: editingRecord.values } : record) : null;
-    await putRecord(record);
-    message.textContent = result
-      ? `已同步到 Word（新增 ${result.added} 条，更新 ${result.updated} 条，已备份原文件）。`
-      : wasEditing ? '已更新本地记录；导出 JSON 后可在电脑端同步到 Word。' : '已保存到本地数据库。';
-    message.className = 'message';
-  } catch (error) {
-    message.textContent = `保存失败：${error.message || error}`;
-    message.className = 'message error';
-    return;
+    if (editing && previous && previous.base !== editing.updatedAt) {
+      localStorage.setItem(draftKey() + ':previous', JSON.stringify(previous));
+    }
+    localStorage.setItem(draftKey(), JSON.stringify({ values: data, base: editing?.updatedAt }));
+    updateDraftStatus();
+  } catch { message('无法保存草稿，请及时保存记录或复制文字。', true); }
+}
+function updateDraftStatus() {
+  const count = [...document.querySelectorAll('textarea[data-label]')].reduce((n, el) => n + el.value.trim().length, 0);
+  const draft = readDraft();
+  $('#draft').textContent = (draft ? '草稿已存本机' : editing ? '编辑中' : '自动存草稿') + ' · ' + count + ' 字';
+}
+function grow(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight + 2, 350) + 'px';
+}
+function editor() {
+  const def = TYPES[type], draft = readDraft();
+  const stale = editing && draft && draft.base !== editing.updatedAt;
+  const data = (!stale && draft?.values) || editing?.values || {};
+  const date = data.日期 || today();
+  const selection = def.choices && [...new Set([...def.choices, data[def.headers[1]]].filter(Boolean))];
+  const hintStart = def.choices ? 2 : 1;
+  const tabs = typeNames.map(name => button('type', TYPES[name].icon,TYPES[name].name,'tab ' + (type === name ? 'active' : ''), `data-type="${name}" aria-pressed="${type === name}"`)).join('');
+  return `<div class="workspace">
+    <section class="paper editor">
+      <div class="landscape">
+        <div class="eyebrow">${editing ? '正在编辑' : '成长手记'}<span> / </span>${def.name}</div>
+        <h1 id="display-date">${dateText(date)}</h1>
+        ${small('focus','expand','专注书写')}
+      </div>
+      <div class="editor-in">
+      ${editing ? `<div class="edit-note">${icon('write')} ${type} · 正在修改已保存的记录</div>` : `<div class="tabs">${tabs}</div>`}
+      ${stale || (editing && localStorage.getItem(draftKey() + ':previous')) ? '<p class="warning">该记录已更新。<button type="button" data-action="old-draft">查看之前的草稿</button></p>' : ''}
+      <form id="record-form" autocomplete="off">
+      <div class="metadata">
+        <label>日期<input type="${isDate(date) ? 'date' : 'text'}" data-label="日期" value="${esc(date)}"></label>
+        ${def.choices ? `<label>${def.headers[1]}<select data-label="${def.headers[1]}">${selection.map(o => `<option ${o === data[def.headers[1]] ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>` : ''}
+      </div>
+      <div class="fields">
+        ${def.headers.slice(hintStart).map((label, i) => {
+          const wide = def.choices ? i === 0 : i === 0 || i === 5;
+          return `<label class="field ${wide ? 'wide' : ''}"><span>${label}</span>
+            <textarea rows="${i === 0 && def.choices ? 3 : 2}" data-label="${label}" placeholder="${def.hints[i]}">${esc(data[label])}</textarea></label>`;
+        }).join('')}
+      </div></form>
+      </div>
+      <div class="actions"><span id="draft"></span>${button('prompt', 'sparkle', 'AI 复盘', 'ai')}
+        ${button('clear', '', editing ? '取消编辑' : '清空', 'outline','id="clear"')}
+        ${button('save', 'check', editing ? '保存修改' : '保存记录', 'primary', 'id="save" title="Ctrl + Enter"')}
+      </div>
+    </section>
+    <aside><section class="paper calendar" id="calendar"></section>
+      <section class="paper recent"><div class="row"><h2>已保存记录</h2>${button('page','', '全部 ' + records.length + icon('arrow'), 'link', 'data-view="book"')}</div>
+      ${records.length ? records.slice(0, 5).map(r => row(r,true)).join('') : empty()}</section>
+    </aside>
+  </div>`;
+}
+function dateText(date) {
+  if (!isDate(date)) return esc(date || '选择日期');
+  const d = new Date(date + 'T12:00:00');
+  return `${d.getMonth()+1}月${d.getDate()}日 <span>${d.getFullYear()} 年 · 星期${'日一二三四五六'[d.getDay()]}</span>`;
+}
+function showCalendar() {
+  const year = month.getFullYear(), m = month.getMonth();
+  const start = (new Date(year, m, 1).getDay() + 6) % 7;
+  const total = new Date(year, m + 1, 0).getDate();
+  const counts = new Map();
+  for (const r of records) counts.set(r.date, (counts.get(r.date) || 0) + 1);
+  const current = today();
+  let days = '<span></span>'.repeat(start);
+  let entries = 0, active = 0;
+  for (let i = 1; i <= total; i++) {
+    const day = today(new Date(year, m, i));
+    const n = counts.get(day) || 0;
+    entries += n;
+    if (n) active++;
+    days += button('day','',String(i), (day === current ? 'today ' : '') + (n ? 'has' : ''), `data-day="${day}" aria-label="${day}，${n} 条记录" title="${n ? '查看当天的 ' + n + ' 条记录' : '补写当天记录'}"`);
   }
-  clearForm();
-  await loadList();
+  $('#calendar').innerHTML = `<div class="row"><h2>${year} 年 ${m+1} 月</h2><div>${small('prev','prev','上个月')}${button('today','','今天','link')}${small('next','next','下个月')}</div></div>
+    <div class="days">${[...'一二三四五六日'].map(s => '<span>' + s + '</span>').join('')}${days}</div>
+    <div class="cal-bottom"><i></i>本月记录了 <b>${active}</b> 天<span>共 ${entries} 条</span></div>`;
 }
-
-async function loadList() {
-  const list = document.querySelector('#record-list');
-  if (!list) return;
-  const records = (await allRecords()).filter(record => record.type === currentType).reverse();
-  if (!records.length) { list.innerHTML = '<div class="empty">还没有记录。</div>'; return; }
-  const headers = TYPES[currentType].headers;
-  list.innerHTML = `<table><thead><tr>${headers.map(header => `<th>${escapeHtml(header)}</th>`).join('')}<th>操作</th></tr></thead><tbody>${records.map(record => `<tr>${headers.map(header => `<td>${escapeHtml(record.values[header])}</td>`).join('')}<td><div class="record-actions"><button class="button" data-edit="${escapeHtml(record.id)}">编辑</button><button class="button danger" data-delete="${escapeHtml(record.id)}">删除</button></div></td></tr>`).join('')}</tbody></table>`;
-  list.querySelectorAll('[data-edit]').forEach(button => button.addEventListener('click', () => editRecord(button.dataset.edit)));
-  list.querySelectorAll('[data-delete]').forEach(button => button.addEventListener('click', async () => { if (confirm('确定删除这条记录吗？')) { await deleteRecord(button.dataset.delete); loadList(); } }));
+function labelFor(r) {
+  const def = TYPES[r.type];
+  return (def.choices && r.values[def.headers[1]]) || def.name;
 }
-
-async function editRecord(id) {
-  const record = (await allRecords()).find(item => item.id === id);
-  if (!record) return;
-  currentType = record.type;
-  editingRecord = record;
+function summary(r) {
+  const def = TYPES[r.type];
+  return def.headers.slice(def.choices ? 2 : 1).map(k => r.values[k]?.trim()).filter(Boolean).join('　') || r.type;
+}
+function row(r, compact = false) {
+  const id = esc(r.id), def = TYPES[r.type];
+  return `<article class="entry ${def.color}">
+    <button type="button" class="read" data-action="detail" data-id="${id}">
+      <span class="entry-meta"><b>${icon(def.icon)}${esc(labelFor(r))}</b><time>${esc(compact && isDate(r.date) && r.date.startsWith(today().slice(0,4)) ? r.date.slice(5).replace('-', '/') : r.date)}</time></span>
+      <span class="summary">${esc(summary(r))}</span>
+    </button>
+    <div class="edit-set">${button('edit','write','编辑','link',`data-edit="${id}" data-id="${id}"`)}
+    ${compact ? '' : small('delete','clear','移出本机记录库',`data-id="${id}"`)}</div>
+    </article>`;
+}
+function empty() {
+  return `<div class="empty"><img src="./sprout.svg" alt="" width="100" height="72">
+    <strong>${records.length ? '没有匹配的记录' : '从第一条笔记开始'}</strong>
+    ${records.length ? button('reset','','清除筛选','link') :
+      (desktop ? button('restore','history','从 Word 找回记录','link') : page !== 'write' ? button('page','write','写记录','link','data-view="write"') : '写下的每一条记录都会出现在这里。')}</div>`;
+}
+function library() {
+  const review = page === 'review';
+  return `<section class="paper library">
+    <div class="landscape"><h1>${review ? '阶段复盘' : '已保存记录'}</h1>
+      <p>${review ? '回看一段时间内的判断和结果' : '按关键词、类型或日期查找'}</p></div>
+    <div class="filters">
+      <label class="query">搜索<span>${icon('search')}<input type="search" placeholder="搜索正文、领域或客户阶段" id="query" value="${esc(filter.query)}"></span></label>
+      <label>记录类型<select id="category"><option value="">全部类型</option>${typeNames.map(t => `<option value="${t}" ${filter.category === t ? 'selected' : ''}>${TYPES[t].name}</option>`).join('')}</select></label>
+      <label>开始日期<input id="from" type="date" value="${filter.from || ''}"></label>
+      <label>结束日期<input id="to" type="date" value="${filter.to || ''}"></label>
+      ${button('reset','','重置','link')}
+    </div>
+    ${review ? '<label class="follow-up"><input type="checkbox" id="pending" ' + (filter.pending ? 'checked' : '') + '>只看待补结果、待校正或待复盘的记录</label>' : ''}
+    <div id="record-list"></div></section>`;
+}
+function filtered() {
+  const {query, category, from, to} = filter;
+  return records.filter(r => (!category || r.type === category)
+    && (!filter.pending || needsReview(r))
+    && ((!from && !to) || (isDate(r.date) && (!from || r.date >= from) && (!to || r.date <= to)))
+    && (!query || [r.type, ...Object.values(r.values)].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
+}
+function needsReview(r) {
+  return !r.values[(['结果','AI校正后的表述','复盘结论'])[typeNames.indexOf(r.type)]]?.trim();
+}
+function showRecords() {
+  const list = filtered();
+  const review = page === 'review';
+  const counts = typeNames.map(t => list.filter(r => r.type === t).length);
+  const conflict = filter.from && filter.to && filter.from > filter.to;
+  $('#record-list').innerHTML = `${conflict ? '<p class="warning">结束日期应晚于或等于开始日期。</p>' : ''}
+    ${review ? `<section class="stats">${typeNames.map((t,i) => `<div class="${TYPES[t].color}">${icon(TYPES[t].icon)}${TYPES[t].name}<b>${counts[i]}</b></div>`).join('')}</section>` : ''}
+    <div class="list-head row"><h2>${review ? '复盘范围' : '记录库'} <span>${list.length} 条</span></h2>
+    ${review ? button('recap','sparkle','生成复盘提问','primary', list.length ? '' : 'disabled') : button('page','plus','写记录','primary','data-view="write"')}</div>
+    ${list.length ? list.slice(0,shown).map(r => row(r)).join('') : empty()}
+    ${shown < list.length ? button('more','','查看更多','outline') : ''}`;
+}
+function detail(r) {
+  modal(r.date + ' · ' + r.type, `<dl>${Object.entries(r.values).filter(([key,v]) => key !== '日期' && v).map(([k,v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`,
+    button('delete','clear','删除','danger',`data-id="${esc(r.id)}"`) +
+    button('prompt','sparkle','AI 复盘','outline',`data-id="${esc(r.id)}"`) +
+    button('edit','write','编辑','primary',`data-id="${esc(r.id)}"`));
+}
+function showPrompt(list, review = false) {
+  if (!list.length) return;
+  modal('复盘提问', `<p>${list.length} 条记录已整理好。复制前可以删去姓名、联系方式等内容，再粘贴给 AI。这里的修改不会改动原记录。</p>
+    <textarea class="prompt" aria-label="复盘提问内容">${esc(promptFor(list,review))}</textarea>`,
+    button('close','','返回','outline') + button('copy','copy','复制提问','primary'));
+}
+function showTools() {
+  const item = (action, symbol, text) => button(action, symbol, text + icon('next'),'tool');
+  modal('数据管理', `<h3>${desktop ? 'Word 主文档' : '本机存储'}</h3>
+    ${desktop ? `<p>${esc(status?.path || '尚未选择文档')}<br>保存时先备份，再按日期写入对应表格。</p>
+      ${item('word','doc','打开 Word 主文档')}${item('choose','folder','选择 Word 文档')}
+      ${item('restore','history','从 Word 找回记录')}${item('backups','folder','打开备份文件夹')}`
+      : `<p>记录保存在这个浏览器中。清除网站数据或换设备前，请先导出 JSON 备份。</p>
+      ${item('word','doc','导出 Word 阅读版')}`}
+    <h3>设备间传输</h3><p>本机共有 ${records.length} 条记录。在原设备导出 JSON，传到另一台设备后导入。导入前可以预览变化。</p>
+    ${item('export','export','导出记录 JSON')}${item('import','swap','导入记录 JSON')}
+    <input type="file" id="file" accept=".json,application/json" hidden>`);
+}
+function download(blob, ext) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = 'KK成长记录_' + today() + '.' + ext;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+let plan;
+function preview(raw, restore) {
+  plan = { ...planImport(raw, records, restore), restore };
+  const { changes, added, updated, invalid, skipped, older } = plan;
+  const items = changes.map(r => `<li><b>${esc(r.date)} · ${TYPES[r.type].name} · ${records.some(x => x.id === r.id) ? '更新' : '新增'}</b>${esc(summary(r).slice(0,70))}</li>`).join('');
+  modal(restore ? '找回 Word 中的记录' : '导入预览', `<p>${restore ? '只将缺失的记录补到本机。Word 文件和已有记录保持原样。' : desktop ? '确认后将合并到本机，并同步写入 Word 主文档。' : '确认后将合并到本机记录库。'}</p>
+    <h3>新增 ${added} 条　更新 ${updated} 条</h3>
+    <p>跳过重复 ${skipped} 条，较旧或同时间版本 ${older} 条，格式异常 ${invalid} 条。</p>
+    <ol>${items}</ol>`, button('close','','取消','outline') + button('accept','check','确认导入','primary', changes.length ? '' : 'disabled'));
+}
+async function accept() {
+  const { changes, restore } = plan;
+  const result = !restore && desktop ? await desktop.mergeRecords(changes.map(r => ({
+    ...r, previousValues: records.find(x => x.id === r.id)?.values
+  }))) : null;
+  const n = await commit(changes,result);
+  dialog.close();
+  go('book', {});
+  message(result?.warning || `已合并 ${n} 条记录${result ? '，Word 新增 ' + result.added + ' 条，更新 ' + result.updated + ' 条' : ''}。`, !!result?.warning);
+}
+function go(next, criteria) {
+  if (page === 'write' && next !== 'write') editing = null;
+  if (next === 'write' && page !== 'write') {
+    editing = null;
+    returnTo = 'write';
+  }
+  page = next;
+  if (criteria) { filter = criteria; shown = 20; }
+  app.classList.remove('focused');
   render();
-  TYPES[currentType].fields.forEach(([label]) => {
-    const field = document.querySelector(`[data-label="${CSS.escape(label)}"]`);
-    if (field) field.value = record.values[label] || '';
-  });
-  document.querySelector('#form-state').textContent = `正在编辑 ${record.values['日期']}`;
-  document.querySelector('#message').textContent = '';
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  window.scrollTo(0,0);
 }
-
-function paragraph(text, bold = false) { return new Paragraph({ children: [{ text: text || '', bold }], spacing: { after: 80 } }); }
-function wordCell(text, width, header = false) { return new TableCell({ width: { size: width, type: WidthType.DXA }, margins: { top: 80, bottom: 80, left: 80, right: 80 }, shading: header ? { fill: '2F5597', type: ShadingType.CLEAR } : undefined, children: [new Paragraph({ alignment: AlignmentType.LEFT, spacing: { before: 0, after: 0 }, children: [{ text: text || '', bold: header, color: header ? 'FFFFFF' : '000000', size: 18 }] })] }); }
-function wordTable(headers, records, columnWidths) {
-  return new Table({ layout: TableLayoutType.FIXED, width: { size: 9360, type: WidthType.DXA }, columnWidths, rows: [new TableRow({ tableHeader: true, children: headers.map((header, index) => wordCell(header, columnWidths[index], true)) }), ...records.map(record => new TableRow({ children: headers.map((header, index) => wordCell(record.values[header] || '', columnWidths[index])) }))] });
+function finish() {
+  localStorage.removeItem(draftKey());
+  localStorage.removeItem(draftKey() + ':previous');
+  const next = editing ? returnTo : 'write';
+  editing = null;
+  go(next);
 }
-
-async function exportWord() {
-  if (window.kkDesktop) {
-    try { await window.kkDesktop.openWord(); } catch (error) { document.querySelector('#message').textContent = `打开 Word 失败：${error.message || error}`; }
-    return;
+function formRecord() {
+  const data = values();
+  if (!isDate(data.日期) && (!editing || data.日期 !== editing.date)) {
+    $('[data-label="日期"]').focus();
+    throw new Error('请选择有效的日期。');
   }
-  const records = await allRecords();
-  const children = [new Paragraph({ text: 'KK个人成长记录', heading: HeadingLevel.TITLE }), paragraph(`导出时间：${new Date().toLocaleString('zh-CN')}`), paragraph('记录保存在当前设备本地数据库中；本文件是当前数据的 Word 导出副本。')];
-  for (const type of Object.keys(TYPES)) {
-    const typeRecords = records.filter(record => record.type === type).sort((a, b) => a.date.localeCompare(b.date));
-    children.push(new Paragraph({ text: type, heading: HeadingLevel.HEADING_1 }));
-    children.push(typeRecords.length ? wordTable(TYPES[type].headers, typeRecords, TYPES[type].columnWidths) : paragraph('暂无记录。'));
+  if (![...document.querySelectorAll('textarea[data-label]')].some(el => el.value.trim())) {
+    $('#record-form textarea').focus();
+    throw new Error('先写下一点内容，再继续。');
   }
-  const blob = await Packer.toBlob(new Document({ sections: [{ properties: {}, children }] }));
-  downloadBlob(blob, `KK成长记录_${today()}.docx`);
+  const id = editing?.id || crypto.randomUUID?.() || Date.now() + '-' + Math.random();
+  return { id, type, date: data.日期, values: data, updatedAt: new Date().toISOString() };
 }
-
-function downloadBlob(blob, filename) { const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = filename; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
-
-async function exportJson() {
-  const records = await allRecords();
-  downloadBlob(new Blob([JSON.stringify(records, null, 2)], { type: 'application/json' }), `KK成长记录_${today()}.json`);
+async function save() {
+  const r = formRecord();
+  if (records.some(x => x.id !== r.id && contentKey(x) === contentKey(r))) throw new Error('已有一条内容相同的记录，请在记录库中编辑。');
+  if (desktop && !status?.exists) throw new Error('请打开数据管理，选择 Word 主文档后再保存。');
+  const result = desktop ? await desktop.saveRecord(editing ? { ...r, previousValues: editing.values } : r) : null;
+  if (result?.duplicateIds?.length) throw new Error('Word 里已有相同内容。可从数据管理找回这条记录。');
+  const action = editing ? '已更新' : '已保存';
+  try { await commit([r],result); }
+  catch (e) {
+    if (result) throw new Error('已写入 Word，但本机存储失败。请检查空间后从 Word 找回记录。');
+    throw e;
+  }
+  if (isDate(r.date)) month = new Date(r.date + 'T12:00:00');
+  finish();
+  message(result?.warning || (result?.merged?.length ? '已保留 Word 中的改动，请核对更新后的记录。' : action + (desktop ? '，已同步到 Word。' : '到本机。')), !!result?.warning);
 }
-
-async function importJson(event) {
-  const file = event.target.files[0];
+async function handle(b) {
+  const { action, id, view, day } = b.dataset;
+  const r = id ? records.find(item => item.id === id) : null;
+  switch (action) {
+    case 'page': go(view, view === 'write' ? null : {}); break;
+    case 'type':
+      if (type !== b.dataset.type) { type = b.dataset.type; render(); }
+      break;
+    case 'focus': {
+      const focus = app.classList.toggle('focused');
+      b.innerHTML = icon(focus ? 'shrink' : 'expand');
+      b.title = focus ? '退出专注' : '专注书写';
+      b.setAttribute('aria-label',b.title);
+      document.querySelectorAll('#record-form textarea').forEach(grow);
+      break;
+    }
+    case 'prev': case 'next': case 'today':
+      month = action === 'today' ? new Date() : new Date(month.getFullYear(), month.getMonth() + (action === 'prev' ? -1 : 1),1);
+      showCalendar(); break;
+    case 'day':
+      if (records.some(x => x.date === day)) go('book', {from: day, to: day});
+      else if (editing) message('正在编辑历史记录，请在表单中调整日期。');
+      else {
+        $('[data-label="日期"]').value = day;
+        saveDraft();
+        $('#display-date').innerHTML = dateText(day);
+        $('#record-form textarea').focus();
+      }
+      break;
+    case 'detail': detail(r); break;
+    case 'edit':
+      dialog.close();
+      if (page !== 'write' || !editing) returnTo = page;
+      type = r.type;
+      editing = r;
+      page = 'write';
+      go('write');
+      break;
+    case 'save': await save(); break;
+    case 'clear':
+      if (!readDraft() || confirm(editing ? '放弃未保存的修改？' : '清空这份草稿？')) finish();
+      break;
+    case 'delete':
+      modal('从本机删除这条记录？', `<p>${esc(r.date)} · ${r.type}</p><p>${esc(summary(r).slice(0,140))}</p><p>仅移出本机记录库，已写入 Word 的原文仍会保留。</p>`,
+        button('close','','取消','outline') + button('remove','clear','确认删除','danger',`data-id="${esc(id)}"`));
+      break;
+    case 'remove':
+      await transact('readwrite', store => store.delete(id));
+      await refresh();
+      localStorage.removeItem('kk:writing:edit:' + id);
+      if (editing?.id === id) editing = null;
+      dialog.close(); render(); message('已从本机移除。'); break;
+    case 'more': shown += 20; showRecords(); break;
+    case 'reset': go(page,{}); break;
+    case 'prompt': showPrompt([r || formRecord()]); break;
+    case 'recap': showPrompt(filtered().reverse(), true); break;
+    case 'old-draft': {
+      const draft = readDraft();
+      const old = draft.base !== editing.updatedAt ? draft : JSON.parse(localStorage.getItem(draftKey() + ':previous'));
+      showPrompt([{type, values: old.values}]); break;
+    }
+    case 'copy':
+      try { await navigator.clipboard.writeText($('.prompt').value); dialog.close(); message('已复制，可以粘贴给 AI。'); }
+      catch { $('.prompt').select(); message('文字已选中，请手动复制。'); }
+      break;
+    case 'tools': showTools(); break;
+    case 'choose': {
+      const selected = await desktop.chooseWord();
+      if (!selected.canceled) { status = selected; render(); showTools(); }
+      break;
+    }
+    case 'word':
+      if (desktop) await desktop.openWord();
+      else download(await createWordBlob(records,TYPES,today()),'docx');
+      break;
+    case 'backups': await desktop.openBackups(); break;
+    case 'restore': preview(await desktop.readWord(),true); break;
+    case 'export': download(new Blob([JSON.stringify(records,null,2)], { type:'application/json' }),'json'); break;
+    case 'import': $('#file').click(); break;
+    case 'accept': await accept(); break;
+    case 'close': dialog.close(); break;
+  }
+}
+async function perform(task) {
+  if (busy) return;
+  busy = true;
+  app.inert = true;
+  dialog.inert = true;
+  try { await task(); }
+  catch(e) { onError(e); }
+  finally { busy = false; app.inert = false; dialog.inert = false; }
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-action]');
+  if (!b || busy) return;
+  if (['save','accept','restore','remove','choose','word'].includes(b.dataset.action)) perform(() => handle(b));
+  else handle(b).catch(onError);
+});
+document.addEventListener('change', async e => {
+  if (e.target.id !== 'file') return;
+  const file = e.target.files[0];
+  e.target.value = '';
   if (!file) return;
-  const records = JSON.parse(await file.text());
-  const valid = records.filter(record => record.id && record.type && record.values);
-  const existingById = new Map((await allRecords()).map(record => [record.id, record]));
-  const recordsToSync = valid.map(record => {
-    const existing = existingById.get(record.id);
-    return existing ? { ...record, previousValues: existing.values } : record;
+  await perform(async () => {
+    let raw;
+    try { raw = JSON.parse((await file.text()).replace(/^\uFEFF/,'')); }
+    catch { throw new Error('无法读取文件，请检查是否为成长记录导出的 JSON。'); }
+    preview(raw,false);
   });
-  let result = null;
-  if (window.kkDesktop) result = await window.kkDesktop.mergeRecords(recordsToSync);
-  for (const record of valid) await putRecord(record);
-  await loadList();
-  document.querySelector('#message').textContent = result ? `JSON 已同步到 Word：新增 ${result.added} 条，更新 ${result.updated} 条，跳过 ${result.skipped} 条。` : 'JSON 记录已合并到本地数据库。';
-  event.target.value = '';
+});
+app.addEventListener('input', e => {
+  const el = e.target;
+  if (el.dataset.label) {
+    if (el.tagName === 'TEXTAREA') grow(el);
+    if (el.dataset.label === '日期') $('#display-date').innerHTML = dateText(el.value);
+    saveDraft();
+  } else if (el.closest('.filters, .follow-up')) {
+    filter[el.id] = el.type === 'checkbox' ? el.checked : el.value;
+    shown = 20;
+    showRecords();
+  }
+});
+app.addEventListener('submit', e => e.preventDefault());
+document.addEventListener('keydown', e => {
+  if (dialog.open || busy || page !== 'write') return;
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); perform(save); }
+  if (e.key === 'Escape' && app.classList.contains('focused')) $('[data-action="focus"]').click();
+});
+async function start() {
+  database = await openDb();
+  await refresh();
+  if (desktop) status = await desktop.getWordStatus();
+  render();
 }
-
-async function chooseWord() {
-  if (!window.kkDesktop) { document.querySelector('#message').textContent = '手机端不能选择电脑本地 Word，请在电脑 App 中操作。'; return; }
-  const result = await window.kkDesktop.chooseWord();
-  if (!result.canceled) refreshDesktopStatus();
+if ('serviceWorker' in navigator && location.protocol.startsWith('http') && import.meta.env.PROD) {
+  navigator.serviceWorker.register('./sw.js').catch(() => message('离线缓存暂不可用，请联网后重新打开。',true));
 }
-
-async function refreshDesktopStatus() {
-  if (!window.kkDesktop) return;
-  const status = await window.kkDesktop.getWordStatus();
-  document.querySelector('#storage-title').textContent = status.exists ? 'Word 主文档已连接' : '尚未连接 Word';
-  document.querySelector('#storage-path').textContent = status.path || '请点击左侧“选择 Word 文档”';
-}
-
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {});
-}
-render();
+start().catch(e => { app.textContent = '无法读取本地记录，请检查浏览器存储权限后重新打开。'; onError(e); });
